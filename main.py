@@ -1,28 +1,31 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Zengoma_v2: Depth 1 逆駒得評価・最弱クラス将棋AI (Floodgate CSAモード対応)
-Python 3.8+ 標準ライブラリのみで動作します。
+Zengoma_v2: Depth 1 逆駒得評価・最弱クラス将棋AI
+Floodgate CSAモード & Render Web Service 対応版 (Python 3.8+ 標準ライブラリのみ)
 """
 
 import argparse
+import os
 import random
 import socket
 import sys
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Dict, List, Optional, Tuple
 
 # ==============================================================================
-# 接続・プレイヤー設定 (環境に合わせてここを変更するか、CLI引数で指定してください)
+# 接続・プレイヤー設定 (環境変数またはCLI引数でも上書き可能)
 # ==============================================================================
 HOST = "wdoor.c.u-tokyo.ac.jp"
 PORT = 4081
 USERNAME = "Zengoma_v2"
 GAMENAME = "floodgate-300-10F"
-TRIP = "change_this_to_your_unique_trip"  # ※固有の文字列に変更してください(平文送信されます)
+TRIP = "zengomayowaiyo"  # ※固有の文字列に変更してください(平文送信されます)
 
-KEEP_ALIVE_INTERVAL = 60.0   # 待機中/対局中のKeep-Alive送信間隔(秒) ※30秒未満での連続送信禁止
-RECONNECT_DELAY = 10.0       # 終局後・切断時の再接続待機秒数
+KEEP_ALIVE_INTERVAL = 40.0   # 待機中/対局中のKeep-Alive送信間隔(秒) ※30秒未満での連続送信禁止
+RECONNECT_DELAY = 12.0       # 終局後・切断時の再接続待機秒数
 PREFER_BLUNDER = True        # True: Depth1でも敵の利きに駒をタダ捨て・玉突撃を優先 / False: 純粋な駒割り反転のみ
 
 # ==============================================================================
@@ -132,13 +135,13 @@ class ShogiBoard:
             self.turn,
         )
 
-    def parse_csa_position(self, lines: List[str]) -> None:
+    def parse_csa_position(self, lines: List[str], default_turn: int = BLACK) -> None:
         self.board = [EMPTY] * 81
         self.hands = {
             BLACK: {pt: 0 for pt in HAND_PIECES},
             WHITE: {pt: 0 for pt in HAND_PIECES},
         }
-        self.turn = BLACK
+        self.turn = default_turn
         self.move_count = 0
         self.history = {}
 
@@ -172,7 +175,6 @@ class ShogiBoard:
                 key = self.position_key()
                 self.history[key] = 1
             elif position_parsed and (line.startswith("+") or line.startswith("-")) and len(line) >= 7:
-                # 途中開始局面用に既存棋譜が含まれる場合
                 move_str = line.split(",")[0]
                 move = self.csa_to_move(move_str)
                 self.push_move(move)
@@ -298,11 +300,9 @@ class ShogiBoard:
         ff, fr, tf, tr, pt, promote = move
         to_i = idx_of(tf, tr)
         if ff == 0:
-            # 駒打ち
             self.hands[self.turn][pt] -= 1
             self.board[to_i] = self.turn * pt
         else:
-            # 盤上移動
             captured = self.board[to_i]
             if captured != EMPTY:
                 cap_pt = abs(captured)
@@ -371,14 +371,12 @@ class ShogiBoard:
             if self.hands[t][pt] <= 0:
                 continue
             for f in range(1, 10):
-                # 二歩チェック
                 if pt == FU:
                     if any(self.board[idx_of(f, rr)] == t * FU for rr in range(1, 10)):
                         continue
                 for r in range(1, 10):
                     if self.board[idx_of(f, r)] != EMPTY:
                         continue
-                    # 行き所のない駒打ち禁止
                     if t == BLACK:
                         if (pt in (FU, KY) and r == 1) or (pt == KE and r <= 2):
                             continue
@@ -386,7 +384,6 @@ class ShogiBoard:
                         if (pt in (FU, KY) and r == 9) or (pt == KE and r >= 8):
                             continue
 
-                    # 打ち歩詰めチェック
                     if check_uchifuzume and pt == FU and opp_king is not None:
                         if opp_king == (f, r - t):
                             test_b = self.apply_move_for_search((0, 0, f, r, FU, False))
@@ -432,7 +429,6 @@ def evaluate_board_reverse(board: ShogiBoard, my_turn: int) -> float:
     """
     material = 0.0
 
-    # 盤上の駒
     for p in board.board:
         if p == EMPTY:
             continue
@@ -442,16 +438,13 @@ def evaluate_board_reverse(board: ShogiBoard, my_turn: int) -> float:
         else:
             material -= val
 
-    # 持ち駒（盤上に打って消費した方が手持ちが減って喜ぶよう 1.05 倍）
     for pt in HAND_PIECES:
         material += board.hands[my_turn][pt] * PIECE_VALUES[pt] * 1.05
         material -= board.hands[-my_turn][pt] * PIECE_VALUES[pt] * 1.05
 
-    # 「駒得の逆」が基本スコア
     score = -material
 
     if PREFER_BLUNDER:
-        # Depth 1 でもタダ捨てを積極的に選ぶため、相手の利きに入っている自分の駒を「損失予定＝加点」する
         for i, p in enumerate(board.board):
             if p * my_turn <= 0:
                 continue
@@ -465,20 +458,15 @@ def evaluate_board_reverse(board: ShogiBoard, my_turn: int) -> float:
                 my_def = board.count_attacks(f, r, my_turn)
                 val = PIECE_VALUES[pt]
                 if my_def == 0:
-                    # 紐がついていない＝タダで取られる大チャンス
                     score += val * 0.60
                 else:
-                    # 紐があっても相手の利きに入っている駒を好む
                     score += val * 0.20
 
-        # 自玉の丸裸・前線突撃をわずかに優遇（同点手ばかりになった際のタイブレーク）
         my_king = board.find_king(my_turn)
         if my_king is not None:
             kf, kr = my_king
-            # 敵陣に近いほど高得点
             advance = (9 - kr) if my_turn == BLACK else (kr - 1)
             score += advance * 3.0
-            # 自玉周辺への相手利きが多く、味方利きが少ないほど高得点
             score += board.count_attacks(kf, kr, -my_turn) * 15.0
             for df, dr in STEP_DIRS[OU]:
                 nf, nr = kf + df, kr + dr
@@ -496,7 +484,6 @@ def select_best_move(board: ShogiBoard) -> Optional[Move]:
 
     my_turn = board.turn
 
-    # 4回目の同一局面（千日手・連続王手の千日手）になりそうな手は、他に合法手がある限り回避
     non_rep_moves: List[Move] = []
     for mv in legal_moves:
         nb = board.apply_move_for_search(mv)
@@ -559,12 +546,10 @@ class CSAClient:
 
     def maybe_keep_alive(self) -> None:
         if self.sock is not None and (time.monotonic() - self.last_send >= KEEP_ALIVE_INTERVAL):
-            # CSA規約上の空行(LF 1文字のみ)送信
             self.sock.sendall(b"\n")
             self.last_send = time.monotonic()
 
     def read_line(self) -> str:
-        """1行受信する（ブロック中も定期的にKeep-Aliveを送信）"""
         assert self.sock is not None
         while not self.line_queue:
             self.maybe_keep_alive()
@@ -584,14 +569,9 @@ class CSAClient:
         return line
 
     def play_one_session(self) -> bool:
-        """
-        接続〜ログイン〜対局待機〜1対局終了までを実行する。
-        再接続を継続する場合は True、認証失敗など回復不能時は False を返す。
-        """
         self.connect()
         print(f"[INFO] Connected to {self.host}:{self.port}", flush=True)
 
-        # 1. ログイン (CSAモード)
         self.send_line(f"LOGIN {self.username} {self.password}")
         while True:
             resp = self.read_line()
@@ -602,7 +582,6 @@ class CSAClient:
                 print("[ERROR] Login rejected (LOGIN:incorrect). Check username/password.", flush=True)
                 return False
 
-        # 2. 対局条件の待機 (毎時0分・30分頃に届く Game_Summary を待つ)
         while True:
             line = self.read_line()
             if line == "BEGIN Game_Summary":
@@ -613,10 +592,9 @@ class CSAClient:
                         break
                     summary_lines.append(sline)
 
-                my_turn, game_id, board = self._parse_game_summary(summary_lines)
+                my_turn, game_id, max_moves, board = self._parse_game_summary(summary_lines)
                 self.send_line("AGREE" if not game_id else f"AGREE {game_id}")
 
-                # 3. START または REJECT 待ち
                 started = False
                 while True:
                     rline = self.read_line()
@@ -630,19 +608,19 @@ class CSAClient:
                 if not started:
                     continue
 
-                # 4. 対局ループ
-                self._game_loop(board, my_turn)
+                self._game_loop(board, my_turn, max_moves)
 
-                # CSAモードでは対局終了後にログアウト状態に戻るため、安全に一旦切断して再接続する
                 try:
                     self.send_line("LOGOUT")
                 except OSError:
                     pass
                 return True
 
-    def _parse_game_summary(self, lines: List[str]) -> Tuple[int, str, ShogiBoard]:
+    def _parse_game_summary(self, lines: List[str]) -> Tuple[int, str, Optional[int], ShogiBoard]:
         my_turn = BLACK
+        to_move = BLACK
         game_id = ""
+        max_moves: Optional[int] = None
         pos_lines: List[str] = []
         in_pos = False
 
@@ -658,18 +636,24 @@ class CSAClient:
                 continue
             if line.startswith("Your_Turn:"):
                 my_turn = BLACK if line.split(":", 1)[1].strip() == "+" else WHITE
+            elif line.startswith("To_Move:"):
+                to_move = BLACK if line.split(":", 1)[1].strip() == "+" else WHITE
             elif line.startswith("Game_ID:"):
                 game_id = line.split(":", 1)[1].strip()
+            elif line.startswith("Max_Moves:"):
+                try:
+                    max_moves = int(line.split(":", 1)[1].strip())
+                except ValueError:
+                    pass
 
         board = ShogiBoard()
         if pos_lines:
-            board.parse_csa_position(pos_lines)
-        return my_turn, game_id, board
+            board.parse_csa_position(pos_lines, default_turn=to_move)
+        return my_turn, game_id, max_moves, board
 
-    def _game_loop(self, board: ShogiBoard, my_turn: int) -> None:
+    def _game_loop(self, board: ShogiBoard, my_turn: int, max_moves: Optional[int]) -> None:
         print(f"[INFO] Game started! My turn: {'BLACK(+)' if my_turn == BLACK else 'WHITE(-)'}", flush=True)
 
-        # 初手が自分の手番なら思考して送信
         if board.turn == my_turn:
             self._think_and_send(board)
 
@@ -678,32 +662,24 @@ class CSAClient:
             if not line or line.startswith("'"):
                 continue
 
-            # 指し手エコーバック (例: +7776FU,T1 / %TORYO,T2)
             if line.startswith("+") or line.startswith("-"):
                 move_part = line.split(",", 1)[0]
                 move = board.csa_to_move(move_part)
                 board.push_move(move)
-                # 注意: 直後に #WIN / #SENNICHITE 等が来る可能性もあるため、
-                # もし終局メッセージがすでにバッファ/ソケットに届く場合でも
-                # 自分の手番になったときは即思考するか?
-                # サーバは千日手等で終局させるなら指し手行の直後に #SENNICHITE を送るが、
-                # 手番が移っていれば次の手が指されてしまう前に終局行を確認したい場合は難しい。
-                # ただしCSA仕様上、終局する指し手(4回目千日手・最大手数等)の後は
-                # 次のクライアントの送信を待たずに終局行が送られてくる。
-                # 念のため「自分の合法手が0のとき=%TORYO」や「最大手数」などの通常手番として進める。
+
                 if board.turn == my_turn:
-                    # もし同一局面が4回目ならサーバから #SENNICHITE が届くはずなので少しだけ受信を覗く
+                    # 4回目千日手または最大手数到達なら、サーバからの終局通知を待つ
                     if board.history.get(board.position_key(), 0) >= 4:
+                        continue
+                    if max_moves is not None and board.move_count >= max_moves:
                         continue
                     self._think_and_send(board)
             elif line.startswith("%"):
-                # %TORYO,T3 や %KACHI,T5 などの通知行（この直後に #RESIGN 等が来る）
                 continue
             elif line in ("#WIN", "#LOSE", "#DRAW", "#CENSORED"):
                 print(f"[INFO] Game finished with result: {line}", flush=True)
                 return
             elif line.startswith("#"):
-                # #RESIGN, #TIME_UP, #SENNICHITE, #MAX_MOVES 等 (直後に #WIN/#LOSE 等が来る)
                 print(f"[INFO] Game end reason: {line}", flush=True)
 
     def _think_and_send(self, board: ShogiBoard) -> None:
@@ -712,6 +688,33 @@ class CSAClient:
             self.send_line("%TORYO")
         else:
             self.send_line(board.move_to_csa(mv))
+
+
+# ==============================================================================
+# Render Web Service 用 簡易ヘルスチェックHTTPサーバー
+# ==============================================================================
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(b"Zengoma_v2 is running")
+
+    def do_HEAD(self) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.end_headers()
+
+    def log_message(self, format: str, *args) -> None:
+        pass  # HTTPアクセスログを抑制
+
+
+def start_health_server() -> None:
+    port = int(os.environ.get("PORT", "10000"))
+    server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    print(f"[INFO] Health check HTTP server listening on 0.0.0.0:{port}", flush=True)
 
 
 # ==============================================================================
@@ -727,7 +730,6 @@ def run_self_test(max_moves: int = 512) -> None:
             print(f"[TEST] Mated in {b.move_count} moves! Winner: {winner}")
             return
         csa = b.move_to_csa(mv)
-        # 変換往復テスト
         assert b.csa_to_move(csa) == mv, f"Roundtrip mismatch: {csa}"
         b.push_move(mv)
         if b.move_count <= 20 or b.move_count % 50 == 0:
@@ -740,11 +742,11 @@ def run_self_test(max_moves: int = 512) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Zengoma_v2 Floodgate CSA Client")
-    parser.add_argument("--host", default=HOST)
-    parser.add_argument("--port", type=int, default=PORT)
-    parser.add_argument("--user", default=USERNAME)
-    parser.add_argument("--gamename", default=GAMENAME)
-    parser.add_argument("--trip", default=TRIP)
+    parser.add_argument("--host", default=os.environ.get("ZENGOMA_HOST", HOST))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("ZENGOMA_PORT", str(PORT))))
+    parser.add_argument("--user", default=os.environ.get("ZENGOMA_USER", USERNAME))
+    parser.add_argument("--gamename", default=os.environ.get("ZENGOMA_GAMENAME", GAMENAME))
+    parser.add_argument("--trip", default=os.environ.get("ZENGOMA_TRIP", TRIP))
     parser.add_argument("--test", action="store_true", help="Run local self-play test without connecting")
     args = parser.parse_args()
 
@@ -753,7 +755,14 @@ def main() -> None:
         return
 
     if args.trip == "change_this_to_your_unique_trip":
-        print("[WARN] デフォルトの trip が使用されています。他の人との重複を避けるため固有文字列に変更してください。", file=sys.stderr)
+        print(
+            "[WARN] デフォルトの trip が使用されています。環境変数 ZENGOMA_TRIP または --trip で固有文字列を設定してください。",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    # Render の Web Service ポート検出用HTTPサーバーを起動
+    start_health_server()
 
     password = f"{args.gamename},{args.trip}"
 
